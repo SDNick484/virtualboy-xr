@@ -155,3 +155,10 @@ def test_mednafen_run_and_swap(tmp_path, monkeypatch):
     t = (tmp_path / "cache" / "virtualboy-xr" / "mednafen-session.cfg").read_text()
     assert "vb.3dreverse 1" in t
     assert vx.main(["--no-place", "--swap-eyes", "--emulator", "retroarch", str(rom)]) == 2
+
+
+def test_portable_appimage_config_folder(tmp_path):
+    exe = _fake(tmp_path, "RetroArch.AppImage")
+    assert vx.find_retroarch(exe)[1].endswith(os.path.join(".config", "retroarch"))
+    (tmp_path / "RetroArch.AppImage.home").mkdir()
+    assert vx.find_retroarch(exe)[1] == str(tmp_path / "RetroArch.AppImage.home" / ".config" / "retroarch")
