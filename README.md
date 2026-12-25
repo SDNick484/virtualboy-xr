@@ -23,7 +23,8 @@ Early. Written and unit tested on a ThinkPad (Gentoo, Xorg, MATE) for the VITURE
 | Stereo picture on VITURE Pro XR, Mednafen | untested |
 | Opening on the glasses (X11) | confirmed 2026-12-24 with RetroArch (Xorg, MATE) |
 | XREAL | untested; nothing in the launcher is VITURE specific |
-| Steam Deck, Game Mode and Desktop Mode | untested; see below |
+| Steam Deck, Game Mode | confirmed 2026-12-24 with Mario's Tennis (SteamOS 3.9.10, RetroArch 1.22.2 Flatpak, `crop` fit); see below |
+| Steam Deck, Desktop Mode | untested |
 
 ## Requirements
 
@@ -44,6 +45,15 @@ Early. Written and unit tested on a ThinkPad (Gentoo, Xorg, MATE) for the VITURE
 - For placing the window: an X11 session with `xrandr` and `libX11`.
 - Your own game files. None are included.
 
+## Install
+
+```
+curl -fsSL https://raw.githubusercontent.com/SDNick484/virtualboy-xr/main/install.sh | sh
+```
+
+That puts the one script in `~/.local/bin` and touches nothing else. Run it again to update. Or
+copy `virtualboy-xr` from this repository to anywhere you like.
+
 ## Use
 
 ```
@@ -61,6 +71,7 @@ Early. Written and unit tested on a ThinkPad (Gentoo, Xorg, MATE) for the VITURE
 | `--swap-eyes` | Swap the two eyes, for when depth looks inside out. Mednafen only. |
 | `--output NAME` | Use this `xrandr` output, whatever its size. Default: the 3840x1080 one. |
 | `--sbs-switch auto\|off` | Ask XRLinuxDriver to switch the glasses to SBS when needed. Default `auto`. |
+| `--steam-shortcut` | Do not start the game: add it to Steam as a non-Steam game that starts it with the options given. Put the game last on the command line. |
 | `--no-place` | Do not look for an output or place the window. Automatic under gamescope and Wayland. |
 | `--retroarch PATH`, `--core PATH`, `--mednafen PATH` | Where the emulator or the core is, when it is not found. |
 
@@ -73,7 +84,8 @@ Each eye of the Virtual Boy is 384x224. Each eye of the glasses is 1920x1080.
   puts each eye in the middle of its own half: (384 + 96) x 4 = 1920. Without it, both eyes would
   sit 192 pixels toward the middle of the screen and everything would look too close.
 - `crop` (RetroArch): 5x, so each eye fills its half from edge to edge, and 4 rows are cut off at
-  the top and at the bottom. Use it with a Beetle VB core too old to have the gap setting.
+  the top and at the bottom. The launcher picks it by itself when the Beetle VB core is too old
+  to have the gap setting (before February 2026).
 - `stretch`: each eye fills its half exactly, squashed by about 4% and with uneven pixel rows.
 
 ## What it writes
@@ -90,12 +102,29 @@ Each eye of the Virtual Boy is 384x224. Each eye of the glasses is 1920x1080.
 
 ## Steam Deck
 
-Not tested yet. What is expected:
+Tried on 2026-12-24 on a Steam Deck OLED with SteamOS 3.9.10, RetroArch 1.22.2 from Flathub (as
+set up by EmuDeck), and a VITURE Pro XR.
 
-- Game Mode: gamescope owns the display, so the launcher does not place the window. The glasses
-  must be the display in use, in SBS mode, and the game's resolution in Steam must be 3840x1080
-  ("Native"). Whether gamescope then passes the frame to the glasses unscaled is the open question.
-- Desktop Mode is a Wayland session, where the launcher does not place the window either.
+Set up, in Desktop Mode or over SSH:
+
+1. Have RetroArch and its Beetle VB core. EmuDeck installs both.
+2. Install `virtualboy-xr` with the line under [Install](#install).
+3. `~/.local/bin/virtualboy-xr --steam-shortcut path/to/game.vb` for each game. The shortcut
+   appears in your library under Non-Steam, named after the game with "(3D)" added.
+
+**Game Mode** works. With the glasses in SBS, gamescope gives the game a 3840x1080 window and
+each eye gets its half. The launcher notices gamescope and does not look for an output or place
+the window.
+
+- Have the glasses in SBS when you start the game. The Steam interface is drawn across the whole
+  3840x1080 frame while they are, so find the game with the glasses in 1080p, switch them to SBS,
+  then press A to start it.
+- The Beetle VB core that EmuDeck installed here was from April 2024, too old for the gap
+  setting, so this run used the `crop` fit. Updating the core in RetroArch (Online Updater, Core
+  Downloader) gives the default fit; that has not been tried on the Deck.
+
+**Desktop Mode** is a Wayland session and has not been tried. The launcher does not place the
+window there.
 
 ## Tests
 

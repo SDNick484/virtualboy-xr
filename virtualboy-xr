@@ -26,6 +26,7 @@ import ctypes
 import ctypes.util
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -526,6 +527,15 @@ def find_core(explicit, cfg_dir):
     return None
 
 
+def core_has_separation(path):
+    """False for a Beetle VB core built before February 2026, which has no gap setting."""
+    try:
+        with open(path, "rb") as f:
+            return b"vb_sidebyside_separation" in f.read()
+    except OSError:
+        return True  # cannot tell; assume a current core
+
+
 def retroarch_session(args, monitor):
     """Writes the session files; returns the command, or None with the reason noted."""
     found = find_retroarch(args.retroarch)
@@ -538,6 +548,10 @@ def retroarch_session(args, monitor):
         note(f"the Beetle VB core ({CORE_FILE}) was not found; in RetroArch use Online Updater, "
              "Core Downloader, or pass --core PATH")
         return None
+    if args.fit == "integer" and not core_has_separation(core):
+        note("this Beetle VB core is too old for the gap between the eyes; using --fit crop. "
+             "Update the core (Online Updater, Core Downloader) for the default fit")
+        args.fit = "crop"
     # A Flatpak RetroArch can always read its own config directory.
     sdir = os.path.join(cfg_dir, "virtualboy-xr")
     options_path = os.path.join(sdir, "options.cfg")
@@ -594,6 +608,54 @@ def mednafen_session(args, monitor):
     return cmd + ["-ovconfig", path, args.rom]
 
 
+# ---------------------------------------------------------- Steam shortcut
+
+
+def shortcut_title(game_path):
+    """A game file's name without its extension and (region) or [tag] groups."""
+    stem = os.path.splitext(os.path.basename(game_path))[0]
+    title = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", stem).strip() or stem
+    return re.sub(r"[/\\\0]", "-", title)
+
+
+def write_shortcut(game_path, launcher, options, home, env):
+    """Writes a small script that starts one game through this launcher; returns its path.
+
+    Steam names a non-Steam game after its file, so the script is named after the game.
+    """
+    base = env.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    d = os.path.join(base, "virtualboy-xr", "shortcuts")
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, shortcut_title(game_path) + " (3D)")
+    words = [launcher] + list(options) + [os.path.abspath(game_path)]
+    body = ("#!/bin/sh\n"
+            "# Made by virtualboy-xr --steam-shortcut. To remove it, delete this file and the\n"
+            "# shortcut in Steam.\n"
+            f"exec {' '.join(shlex.quote(w) for w in words)}\n")
+    tmp = path + ".virtualboy-xr.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(body)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, path)
+    return path
+
+
+def add_to_steam(script):
+    """True when SteamOS's own tool handed the script to the running Steam."""
+    tool = shutil.which("steamos-add-to-steam")
+    if not tool:
+        return False
+    try:
+        return subprocess.run([tool, script], timeout=30).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def shortcut_options(argv):
+    """The options to repeat in a shortcut: everything given except the game and the flag."""
+    return [a for a in argv[:-1] if a != "--steam-shortcut"]
+
+
 # --------------------------------------------------------------------- main
 
 
@@ -635,15 +697,31 @@ def main(argv=None):
     ap.add_argument("--no-place", action="store_true",
                     help="do not look for an output or place the window "
                          "(automatic under gamescope and Wayland)")
+    ap.add_argument("--steam-shortcut", action="store_true",
+                    help="do not start the game: add it to Steam as a non-Steam game that "
+                         "starts it this way (put the game last on the command line)")
     ap.add_argument("--retroarch", metavar="PATH", help="RetroArch binary or AppImage")
     ap.add_argument("--core", metavar="PATH", help=f"the Beetle VB core, {CORE_FILE}")
     ap.add_argument("--mednafen", metavar="PATH", help="Mednafen binary")
+    argv = sys.argv[1:] if argv is None else list(argv)
     args = ap.parse_args(argv)
     if not 0 <= args.separation <= 256:
         ap.error("--separation must be 0 to 256")
     if not os.path.isfile(args.rom):
         ap.error(f"no such game file: {args.rom}")
     args.rom = os.path.abspath(args.rom)
+
+    if args.steam_shortcut:
+        if not argv or os.path.abspath(argv[-1]) != args.rom:
+            ap.error("--steam-shortcut: put the game last on the command line")
+        script = write_shortcut(args.rom, os.path.realpath(__file__), shortcut_options(argv),
+                                os.path.expanduser("~"), os.environ)
+        if add_to_steam(script):
+            note(f"added to Steam: {os.path.basename(script)} (library, Non-Steam)")
+        else:
+            note(f"wrote {script}")
+            note("add it in Steam: Games, Add a Non-Steam Game to My Library, Browse")
+        return 0
 
     if args.emulator == "auto":
         have_ra = find_retroarch(args.retroarch) is not None
