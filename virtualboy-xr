@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+"""virtualboy-xr: play Virtual Boy games in stereoscopic 3D on XR glasses (VITURE, XREAL).
+
+Starts a stock emulator in full-width side by side stereo and shows the game
+full screen on the glasses' 3840x1080 output: left half to the left eye, right
+half to the right eye. The picture is fixed to the head (no head tracking).
+
+Two emulators are supported, neither of them patched:
+  retroarch  RetroArch with the Beetle VB core (the default).
+  mednafen   Standalone Mednafen (has an eye swap, which Beetle VB lacks).
+
+What it does, in order:
+  1. Finds a 3840x1080 output. If there is none, asks XRLinuxDriver to switch
+     the glasses to SBS mode and waits for the output to appear.
+  2. Writes the stereo settings to session files that the emulator reads for
+     this run only. The emulator's own configuration is not touched.
+  3. Runs the emulator full screen on the glasses.
+  4. At exit, if it switched the glasses, switches them back to 1080p.
+
+Standard library only. X11 for the output lookup and window placement; under
+gamescope (Steam Deck Game Mode) and Wayland placement is skipped.
+"""
+
+import argparse
+import ctypes
+import ctypes.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+SBS_W, SBS_H = 3840, 1080
+EYE_W, EYE_H = 384, 224  # one Virtual Boy screen
+DRIVER_FRESH_S = 5
+SWITCH_WAIT_S = 8.0
+RETROARCH_FLATPAK = "org.libretro.RetroArch"
+MEDNAFFE_FLATPAK = "com.github.AmatCoder.mednaffe"
+CORE_FILE = "mednafen_vb_libretro.so"
+CORE_NAME = "Beetle VB"
+
+
+def note(msg):
+    print(f"virtualboy-xr: {msg}", file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- outputs
+
+_OUTPUT_RE = re.compile(r"^(\S+) connected (?:primary )?(\d+)x(\d+)\+(-?\d+)\+(-?\d+)")
+
+
+def parse_xrandr(text):
+    """[(name, w, h, x, y)] for every connected output that has a mode set."""
+    outs = []
+    for line in text.splitlines():
+        m = _OUTPUT_RE.match(line)
+        if m:
+            outs.append((m.group(1), *(int(g) for g in m.group(2, 3, 4, 5))))
+    return outs
+
+
+def list_outputs():
+    try:
+        r = subprocess.run(["xrandr", "--query"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return parse_xrandr(r.stdout) if r.returncode == 0 else []
+
+
+def pick_output(outs, name):
+    for o in outs:
+        if name:
+            if o[0] == name:
+                return o
+        elif (o[1], o[2]) == (SBS_W, SBS_H):
+            return o
+    return None
+
+
+# ----------------------------------------------------------- XRLinuxDriver
+
+
+def driver_dir():
+    return os.environ.get("XRD_XRDRIVER_DIR") or "/dev/shm"
+
+
+def parse_driver_state(text):
+    st = {}
+    for line in text.splitlines():
+        k, sep, v = line.partition("=")
+        if sep and k in ("heartbeat", "sbs_mode_supported", "sbs_mode_enabled"):
+            st[k] = v.strip()
+    return st
+
+
+def driver_sbs_problem(st, now):
+    """None when the driver can be asked to enable SBS, else the reason."""
+    try:
+        age = abs(now - int(st["heartbeat"]))
+    except (KeyError, ValueError):
+        return "XRLinuxDriver is not running (no heartbeat in its state file)"
+    if age > DRIVER_FRESH_S:
+        return f"XRLinuxDriver is not running (its heartbeat is {age} s old)"
+    if "sbs_mode_supported" not in st:
+        return "XRLinuxDriver reports no glasses connected"
+    if st["sbs_mode_supported"] != "true":
+        return "XRLinuxDriver reports that these glasses cannot switch to SBS"
+    if st.get("sbs_mode_enabled") == "true":
+        return "XRLinuxDriver reports the glasses already in SBS mode"
+    return None
+
+
+def driver_request(text):
+    path = os.path.join(driver_dir(), "xr_driver_control")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+
+
+def switch_to_sbs(output_name):
+    """Returns (output or None, switched_by_us, reason)."""
+    try:
+        with open(os.path.join(driver_dir(), "xr_driver_state")) as f:
+            st = parse_driver_state(f.read())
+    except OSError:
+        return None, False, "XRLinuxDriver is not running (cannot read its state file)"
+    why = driver_sbs_problem(st, int(time.time()))
+    if why:
+        return None, False, why
+    try:
+        driver_request("sbs_mode=enable\n")
+    except OSError as e:
+        return None, False, f"cannot write the driver's control file: {e}"
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < SWITCH_WAIT_S:
+        time.sleep(0.2)
+        out = pick_output(list_outputs(), None)
+        if out and (not output_name or out[0] == output_name):
+            note(f"switched the glasses to SBS in {time.monotonic() - t0:.1f} s")
+            return out, True, None
+    return None, False, (
+        f"asked XRLinuxDriver to switch the glasses to SBS, but no {SBS_W}x{SBS_H} "
+        f"output appeared within {SWITCH_WAIT_S:.0f} s"
+    )
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".virtualboy-xr.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+# ------------------------------------------------------------ window placer
+
+
+class _ClientMessage(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_long * 5),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [("xclient", _ClientMessage), ("pad", ctypes.c_long * 24)]
+
+
+_ERR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+
+
+class Placer:
+    """Keeps a process's full-screen windows on one rectangle of the X screen."""
+
+    def __init__(self):
+        name = ctypes.util.find_library("X11")
+        if not name:
+            raise OSError("libX11 not found")
+        x = self.x = ctypes.CDLL(name)
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x.XDefaultRootWindow.restype = ctypes.c_ulong
+        x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x.XInternAtom.restype = ctypes.c_ulong
+        x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x.XGetWindowProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+            ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        x.XFree.argtypes = [ctypes.c_void_p]
+        x.XGetGeometry.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint), ctypes.POINTER(ctypes.c_uint),
+        ]
+        x.XTranslateCoordinates.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        x.XMoveWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
+        x.XSendEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long,
+            ctypes.POINTER(_XEvent),
+        ]
+        x.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        # Xlib's default error handler exits the process; a window that closes
+        # between two calls must not take the launcher down.
+        self._handler = _ERR_HANDLER(lambda d, e: 0)
+        x.XSetErrorHandler(self._handler)
+        self.d = x.XOpenDisplay(None)
+        if not self.d:
+            raise OSError("cannot open the X display")
+        self.root = x.XDefaultRootWindow(self.d)
+        self.a_clients = self._atom("_NET_CLIENT_LIST")
+        self.a_pid = self._atom("_NET_WM_PID")
+        self.a_state = self._atom("_NET_WM_STATE")
+        self.a_full = self._atom("_NET_WM_STATE_FULLSCREEN")
+
+    def _atom(self, name):
+        return self.x.XInternAtom(self.d, name.encode(), 0)
+
+    def _prop(self, win, atom):
+        """A format-32 property as a list of ints ([] when absent)."""
+        typ, fmt = ctypes.c_ulong(), ctypes.c_int()
+        n, left, data = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_void_p()
+        rc = self.x.XGetWindowProperty(
+            self.d, win, atom, 0, 4096, 0, 0,
+            ctypes.byref(typ), ctypes.byref(fmt), ctypes.byref(n), ctypes.byref(left),
+            ctypes.byref(data),
+        )
+        if rc != 0 or not data:
+            return []
+        try:
+            if fmt.value != 32:
+                return []
+            arr = ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))
+            return [arr[i] for i in range(n.value)]
+        finally:
+            self.x.XFree(data)
+
+    def _center(self, win):
+        root, x, y = ctypes.c_ulong(), ctypes.c_int(), ctypes.c_int()
+        w, h, bw, depth = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+        if not self.x.XGetGeometry(
+            self.d, win, ctypes.byref(root), ctypes.byref(x), ctypes.byref(y),
+            ctypes.byref(w), ctypes.byref(h), ctypes.byref(bw), ctypes.byref(depth),
+        ):
+            return None
+        rx, ry, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+        if not self.x.XTranslateCoordinates(
+            self.d, win, self.root, 0, 0, ctypes.byref(rx), ctypes.byref(ry),
+            ctypes.byref(child),
+        ):
+            return None
+        return rx.value + w.value // 2, ry.value + h.value // 2
+
+    def _set_fullscreen(self, win, on):
+        ev = _XEvent()
+        c = ev.xclient
+        c.type = 33  # ClientMessage
+        c.window = win
+        c.message_type = self.a_state
+        c.format = 32
+        c.data[0] = 1 if on else 0  # _NET_WM_STATE_ADD / _REMOVE
+        c.data[1] = self.a_full
+        c.data[3] = 2  # source: pager
+        mask = (1 << 20) | (1 << 19)  # SubstructureRedirect | SubstructureNotify
+        self.x.XSendEvent(self.d, self.root, 0, mask, ctypes.byref(ev))
+        self.x.XSync(self.d, 0)
+
+    def step(self, pids, rect):
+        """One pass; returns how many windows it moved."""
+        x0, y0, w, h = rect
+        moved = 0
+        for win in self._prop(self.root, self.a_clients):
+            pid = self._prop(win, self.a_pid)
+            if not pid or pid[0] not in pids:
+                continue
+            if self.a_full not in self._prop(win, self.a_state):
+                continue
+            c = self._center(win)
+            if c is None or (x0 <= c[0] < x0 + w and y0 <= c[1] < y0 + h):
+                continue
+            self._set_fullscreen(win, False)
+            time.sleep(0.25)
+            self.x.XMoveWindow(self.d, win, x0 + 40, y0 + 40)
+            self.x.XSync(self.d, 0)
+            time.sleep(0.25)
+            self._set_fullscreen(win, True)
+            time.sleep(0.5)
+            moved += 1
+        return moved
+
+
+def child_pids(pid):
+    """pid and its descendants (an AppImage or wrapper script forks the real one)."""
+    pids, frontier = {pid}, [pid]
+    while frontier:
+        p = frontier.pop()
+        try:
+            for t in os.listdir(f"/proc/{p}/task"):
+                with open(f"/proc/{p}/task/{t}/children") as f:
+                    for c in f.read().split():
+                        if int(c) not in pids:
+                            pids.add(int(c))
+                            frontier.append(int(c))
+        except (OSError, ValueError):
+            pass
+    return pids
+
+
+def place_loop(placer, proc, rect, stop):
+    said = False
+    while not stop.wait(0.3):
+        try:
+            if placer.step(child_pids(proc.pid), rect) and not said:
+                note("moved the full-screen game to the glasses")
+                said = True
+        except Exception as e:  # never let the helper thread kill a play session
+            note(f"window placement stopped: {e}")
+            return
+
+
+# ------------------------------------------------------------- environment
+
+_MONITOR_RE = re.compile(r"^\s*(\d+):\s+\S+\s+\S+\s+(\S+)\s*$")
+
+
+def parse_listmonitors(text):
+    """Output names in `xrandr --listmonitors` order (the order Xinerama and SDL use)."""
+    return [m.group(2) for m in map(_MONITOR_RE.match, text.splitlines()) if m]
+
+
+def monitor_index(name):
+    """0-based position of an output among the monitors, or None."""
+    try:
+        r = subprocess.run(["xrandr", "--listmonitors"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    names = parse_listmonitors(r.stdout) if r.returncode == 0 else []
+    return names.index(name) if name in names else None
+
+
+def session_kind(env):
+    """'gamescope', 'wayland' or 'x11'."""
+    if env.get("GAMESCOPE_WAYLAND_DISPLAY") or env.get("XDG_CURRENT_DESKTOP") == "gamescope":
+        return "gamescope"
+    if env.get("XDG_SESSION_TYPE") == "wayland" or (env.get("WAYLAND_DISPLAY") and not env.get("DISPLAY")):
+        return "wayland"
+    return "x11"
+
+
+def switch_to_sbs_unseen():
+    """SBS switch where the outputs cannot be listed. Returns (switched_by_us, reason)."""
+    try:
+        with open(os.path.join(driver_dir(), "xr_driver_state")) as f:
+            st = parse_driver_state(f.read())
+    except OSError:
+        return False, "XRLinuxDriver is not running (cannot read its state file)"
+    why = driver_sbs_problem(st, int(time.time()))
+    if why:
+        return False, why
+    try:
+        driver_request("sbs_mode=enable\n")
+    except OSError as e:
+        return False, f"cannot write the driver's control file: {e}"
+    time.sleep(3.0)  # let the display re-enumerate before the emulator asks for its size
+    return True, None
+
+
+# ------------------------------------------------------------------ layout
+
+
+def eye_layout(separation, width=SBS_W, height=SBS_H):
+    """Integer fit of the (eye + gap + eye) frame on the screen.
+
+    Returns (scale, eye_w, eye_h, offset): offset is how far, in screen pixels,
+    each eye's center sits from the center of its own half of the screen.
+    Positive is toward the middle of the screen (the eyes turn inward more).
+    """
+    scale = min(width // (2 * EYE_W + separation), height // EYE_H)
+    if scale < 1:
+        return 0, 0, 0, 0
+    spacing = (EYE_W + separation) * scale  # between the two eye centers
+    return scale, EYE_W * scale, EYE_H * scale, (width // 2 - spacing) / 2
+
+
+def describe_layout(separation, fit):
+    if fit == "stretch":
+        return "each eye stretched to fill its half of the screen"
+    if fit == "crop":
+        return "each eye 1920x1120 at 5x; 4 rows cut off at the top and at the bottom"
+    scale, w, h, off = eye_layout(separation)
+    where = "centered in its half" if off == 0 else (
+        f"{abs(off):g} px {'toward the middle' if off > 0 else 'toward the edge'} of its half")
+    return f"each eye {w}x{h} at {scale}x, {where}"
+
+
+COLORS = {  # name: (Beetle VB palette, Mednafen vb.default_color)
+    "red": ("black & red", "0xFF0000"),
+    "white": ("black & white", "0xFFFFFF"),
+    "blue": ("black & blue", "0x0000FF"),
+    "cyan": ("black & cyan", "0x00FFFF"),
+    "green": ("black & green", "0x00FF00"),
+    "magenta": ("black & magenta", "0xFF00FF"),
+    "yellow": ("black & yellow", "0xFFFF00"),
+}
+
+
+def flatpak_has(app):
+    if not shutil.which("flatpak"):
+        return False
+    try:
+        r = subprocess.run(["flatpak", "info", app], capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def executable(*cands):
+    for c in cands:
+        c = shutil.which(c) if c and os.sep not in c else c
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return os.path.realpath(c)
+    return None
+
+
+def config_home():
+    return os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+
+
+# --------------------------------------------------------------- RetroArch
+
+_CFG_LINE = re.compile(r'^\s*([A-Za-z0-9_.\-]+)\s*=\s*"(.*)"\s*$')
+
+
+def cfg_set(text, values):
+    """RetroArch key = "value" text with these keys set (replaced in place, else appended)."""
+    left = dict(values)
+    lines = []
+    for line in text.splitlines():
+        m = _CFG_LINE.match(line)
+        if m and m.group(1) in left:
+            line = f'{m.group(1)} = "{left.pop(m.group(1))}"'
+        lines.append(line)
+    lines += [f'{k} = "{v}"' for k, v in left.items()]
+    return "\n".join(lines) + "\n"
+
+
+def retroarch_separation(separation):
+    """Beetle VB takes 0 to 256 in steps of 4."""
+    return max(0, min(256, 4 * round(separation / 4)))
+
+
+def retroarch_options(base, separation, color, fit):
+    """Core options for the session: the user's own, with the stereo ones set."""
+    return cfg_set(base, {
+        "vb_3dmode": "side-by-side",
+        "vb_sidebyside_separation": str(0 if fit != "integer" else retroarch_separation(separation)),
+        "vb_vr": "disabled",  # keep the packed frame even where the frontend has a stereo mode
+        "vb_color_mode": COLORS[color][0],
+    })
+
+
+def retroarch_config(options_path, monitor, fit):
+    """The appended config. Nothing in it is saved to the user's retroarch.cfg."""
+    v = {
+        "config_save_on_exit": "false",
+        "video_fullscreen": "true",
+        "video_windowed_fullscreen": "true",
+        "video_monitor_index": str(0 if monitor is None else monitor + 1),  # 0 is auto
+        "video_smooth": "false",
+        "video_scale_integer": "false" if fit == "stretch" else "true",
+        "video_scale_integer_axis": "0",
+        "video_scale_integer_scaling": "1" if fit == "crop" else "0",  # 1 over, 0 under
+        "aspect_ratio_index": "24" if fit == "stretch" else "22",  # 24 full, 22 core
+        "global_core_options": "true",
+        "game_specific_options": "false",
+        "core_options_path": options_path,
+    }
+    return cfg_set("", v)
+
+
+def find_retroarch(explicit):
+    """(command list, config directory, is_flatpak) or None."""
+    exe = executable(explicit, os.environ.get("RETROARCH"), "retroarch")
+    if exe:
+        return [exe], os.path.join(config_home(), "retroarch"), False
+    if not explicit and flatpak_has(RETROARCH_FLATPAK):
+        cfg = os.path.expanduser(f"~/.var/app/{RETROARCH_FLATPAK}/config/retroarch")
+        return ["flatpak", "run", RETROARCH_FLATPAK], cfg, True
+    return None
+
+
+def find_core(explicit, cfg_dir):
+    cands = [explicit, os.environ.get("VIRTUALBOY_XR_CORE"), os.path.join(cfg_dir, "cores", CORE_FILE)]
+    cands += [os.path.join(d, CORE_FILE) for d in (
+        "/usr/lib64/libretro", "/usr/lib/libretro", "/usr/lib/x86_64-linux-gnu/libretro",
+        "/usr/local/lib/libretro")]
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+def retroarch_session(args, monitor):
+    """Writes the session files; returns the command, or None with the reason noted."""
+    found = find_retroarch(args.retroarch)
+    if not found:
+        note("RetroArch not found; pass --retroarch PATH, set RETROARCH, or install the Flatpak")
+        return None
+    cmd, cfg_dir, is_flatpak = found
+    core = find_core(args.core, cfg_dir)
+    if not core:
+        note(f"the Beetle VB core ({CORE_FILE}) was not found; in RetroArch use Online Updater, "
+             "Core Downloader, or pass --core PATH")
+        return None
+    # A Flatpak RetroArch can always read its own config directory.
+    sdir = os.path.join(cfg_dir, "virtualboy-xr")
+    options_path = os.path.join(sdir, "options.cfg")
+    base = read_text(os.path.join(cfg_dir, "config", CORE_NAME, CORE_NAME + ".opt"))
+    write_text(options_path, retroarch_options(base, args.separation, args.color, args.fit))
+    cfg_path = os.path.join(sdir, "session.cfg")
+    write_text(cfg_path, retroarch_config(options_path, monitor, args.fit))
+    if is_flatpak:
+        note("RetroArch is a Flatpak: the game file must be somewhere its sandbox can read")
+    return cmd + ["-L", core, f"--appendconfig={cfg_path}", "-f", args.rom]
+
+
+# ---------------------------------------------------------------- Mednafen
+
+
+def mednafen_settings(separation, color, fit, swap, monitor):
+    """Lines for a -ovconfig file. Mednafen never writes these back to mednafen.cfg."""
+    v = {
+        "vb.3dmode": "sidebyside",
+        "vb.sidebyside.separation": str(0 if fit == "stretch" else max(0, min(1024, separation))),
+        "vb.3dreverse": "1" if swap else "0",
+        "vb.default_color": COLORS[color][1],
+        "vb.stretch": "full" if fit == "stretch" else "aspect_int",
+        "vb.videoip": "0",
+        "vb.xres": "0",
+        "vb.yres": "0",
+        "video.fs": "1",
+        "video.fs.display": str(-1 if monitor is None else monitor),
+    }
+    return "".join(f"{k} {val}\n" for k, val in v.items())
+
+
+def find_mednafen(explicit):
+    exe = executable(explicit, os.environ.get("MEDNAFEN"), "mednafen")
+    if exe:
+        return [exe]
+    if not explicit and flatpak_has(MEDNAFFE_FLATPAK):
+        return ["flatpak", "run", "--command=mednafen", MEDNAFFE_FLATPAK]
+    return None
+
+
+def mednafen_session(args, monitor):
+    cmd = find_mednafen(args.mednafen)
+    if not cmd:
+        note("Mednafen not found; pass --mednafen PATH, set MEDNAFEN, or install the Mednaffe Flatpak")
+        return None
+    if args.fit == "crop":
+        note("--fit crop is a RetroArch fit; Mednafen has integer and stretch")
+        return None
+    # Under the home directory, where the Mednaffe Flatpak can read it too.
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    path = os.path.join(base, "virtualboy-xr", "mednafen-session.cfg")
+    write_text(path, mednafen_settings(args.separation, args.color, args.fit, args.swap, monitor))
+    return cmd + ["-ovconfig", path, args.rom]
+
+
+# --------------------------------------------------------------------- main
+
+
+def pick_emulator(choice, swap, have_retroarch, have_mednafen):
+    """(name, None) or (None, reason)."""
+    if choice == "auto":
+        if swap and have_mednafen:
+            return "mednafen", None
+        choice = "retroarch" if have_retroarch or not have_mednafen else "mednafen"
+    if choice == "retroarch" and swap:
+        return None, ("the Beetle VB core has no eye swap in released RetroArch; "
+                      "use --emulator mednafen for --swap-eyes")
+    return choice, None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="virtualboy-xr",
+        description="Play Virtual Boy games in stereoscopic 3D on XR glasses.",
+    )
+    ap.add_argument("rom", help="game to start")
+    ap.add_argument("--emulator", choices=("auto", "retroarch", "mednafen"), default="auto",
+                    help="auto: RetroArch with Beetle VB when installed, else Mednafen")
+    ap.add_argument("--separation", type=int, default=96, metavar="PIXELS",
+                    help="black gap between the two eyes, in Virtual Boy pixels. 96 (default) "
+                         "centers each eye in its half; more pushes the picture away, less "
+                         "pulls it closer. RetroArch rounds to a multiple of 4")
+    ap.add_argument("--fit", choices=("integer", "crop", "stretch"), default="integer",
+                    help="integer: 4x with the gap (default). crop: 5x, fills each half, loses 4 "
+                         "rows top and bottom (RetroArch). stretch: fills each half, 4%% squashed")
+    ap.add_argument("--color", choices=sorted(COLORS), default="red",
+                    help="color of the picture on black (default red)")
+    ap.add_argument("--swap-eyes", dest="swap", action="store_true",
+                    help="left image to the right eye, if depth looks inverted (Mednafen only)")
+    ap.add_argument("--output", metavar="NAME",
+                    help="xrandr output to use, whatever its size (default: the 3840x1080 one)")
+    ap.add_argument("--sbs-switch", choices=("auto", "off"), default="auto",
+                    help="ask XRLinuxDriver to switch the glasses to SBS when needed (default auto)")
+    ap.add_argument("--no-place", action="store_true",
+                    help="do not look for an output or place the window "
+                         "(automatic under gamescope and Wayland)")
+    ap.add_argument("--retroarch", metavar="PATH", help="RetroArch binary or AppImage")
+    ap.add_argument("--core", metavar="PATH", help=f"the Beetle VB core, {CORE_FILE}")
+    ap.add_argument("--mednafen", metavar="PATH", help="Mednafen binary")
+    args = ap.parse_args(argv)
+    if not 0 <= args.separation <= 256:
+        ap.error("--separation must be 0 to 256")
+    if not os.path.isfile(args.rom):
+        ap.error(f"no such game file: {args.rom}")
+    args.rom = os.path.abspath(args.rom)
+
+    if args.emulator == "auto":
+        have_ra = find_retroarch(args.retroarch) is not None
+        have_med = find_mednafen(args.mednafen) is not None
+    else:
+        have_ra = have_med = True
+    emulator, why = pick_emulator(args.emulator, args.swap, have_ra, have_med)
+    if not emulator:
+        note(why)
+        return 2
+
+    kind = session_kind(os.environ)
+    place = not args.no_place and kind == "x11"
+    out, switched, monitor = None, False, None
+    if place:
+        outs = list_outputs()
+        out = pick_output(outs, args.output)
+        need_switch = out is None or (args.output and (out[1], out[2]) == (1920, 1080))
+        if need_switch and args.sbs_switch == "auto":
+            got, switched, why = switch_to_sbs(args.output)
+            out = got or out
+            if not got and out is None:
+                note(f"no {SBS_W}x{SBS_H} output was found; switch the glasses to SBS mode")
+                note(f"automatic SBS switch: {why}")
+        if out is None:
+            if need_switch and args.sbs_switch != "auto":
+                note(f"no {SBS_W}x{SBS_H} output was found; switch the glasses to SBS mode")
+            note("outputs: " + (", ".join(f"{o[0]} ({o[1]}x{o[2]})" for o in outs) or "none"))
+            note("(--no-place starts the game in stereo without looking for the glasses)")
+            return 1
+        note(f"glasses: {out[0]} {out[1]}x{out[2]} at +{out[3]}+{out[4]}")
+        monitor = monitor_index(out[0])
+    else:
+        if not args.no_place:
+            note(f"{kind} session: not placing the window; the glasses must be the display in use")
+        if args.sbs_switch == "auto":
+            switched, why = switch_to_sbs_unseen()
+            if switched:
+                note("asked XRLinuxDriver to switch the glasses to SBS")
+            elif "already" not in why:
+                note(f"automatic SBS switch: {why}; switch the glasses to SBS mode yourself")
+
+    stop = threading.Event()
+    rc = 1
+    try:
+        cmd = (retroarch_session if emulator == "retroarch" else mednafen_session)(args, monitor)
+        if cmd is None:
+            return 2
+        note(f"{emulator}: {describe_layout(args.separation, args.fit)}")
+        proc = subprocess.Popen(cmd)
+        if out is not None:
+            try:
+                placer = Placer()
+                threading.Thread(
+                    target=place_loop, daemon=True,
+                    args=(placer, proc, (out[3], out[4], out[1], out[2]), stop),
+                ).start()
+            except OSError as e:
+                note(f"cannot move the window for you ({e}); drag it to the glasses")
+        try:
+            rc = proc.wait()
+        except KeyboardInterrupt:
+            proc.terminate()
+            rc = proc.wait()
+    finally:
+        stop.set()
+        if switched:
+            try:
+                driver_request("sbs_mode=disable\n")
+                note("asked XRLinuxDriver to switch the glasses back to 1080p")
+            except OSError:
+                pass
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
