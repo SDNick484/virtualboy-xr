@@ -505,7 +505,10 @@ def find_retroarch(explicit):
     """(command list, config directory, is_flatpak) or None."""
     exe = executable(explicit, os.environ.get("RETROARCH"), "retroarch")
     if exe:
-        return [exe], os.path.join(config_home(), "retroarch"), False
+        # A portable AppImage keeps its configuration in a ".home" folder beside it.
+        portable = exe + ".home"
+        base = os.path.join(portable, ".config") if os.path.isdir(portable) else config_home()
+        return [exe], os.path.join(base, "retroarch"), False
     if not explicit and flatpak_has(RETROARCH_FLATPAK):
         cfg = os.path.expanduser(f"~/.var/app/{RETROARCH_FLATPAK}/config/retroarch")
         return ["flatpak", "run", RETROARCH_FLATPAK], cfg, True

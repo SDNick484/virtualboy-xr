@@ -14,15 +14,14 @@ tracking yet.
 
 ## Status
 
-Early. Written and unit tested on a ThinkPad (Gentoo, Xorg, MATE). Nothing below the first row
-has been seen on glasses yet.
+Early. Written and unit tested on a ThinkPad (Gentoo, Xorg, MATE) for the VITURE Pro XR.
 
 | | State |
 |---|---|
 | Output detection, SBS switch checks, session files for both emulators | unit tested |
-| Stereo picture on VITURE Pro XR, RetroArch | untested |
+| Stereo picture on VITURE Pro XR, RetroArch | confirmed 2026-12-24 with Mario's Tennis (Xorg, RetroArch 1.22.2 AppImage, default fit) |
 | Stereo picture on VITURE Pro XR, Mednafen | untested |
-| Opening on the glasses (X11) | untested |
+| Opening on the glasses (X11) | confirmed 2026-12-24 with RetroArch (Xorg, MATE) |
 | XREAL | untested; nothing in the launcher is VITURE specific |
 | Steam Deck, Game Mode and Desktop Mode | untested; see below |
 
@@ -32,7 +31,10 @@ has been seen on glasses yet.
 - One emulator:
   - RetroArch 1.22 or later with the Beetle VB core (Online Updater, Core Downloader, "Nintendo -
     Virtual Boy (Beetle VB)"). The core must be from February 2026 or later for the default fit.
-    A native install or the Flatpak `org.libretro.RetroArch` are both found.
+    A native install or the Flatpak `org.libretro.RetroArch` are both found; pass the official
+    AppImage with `--retroarch`. The AppImage needs a JACK library: with PipeWire, start the
+    launcher with `LD_LIBRARY_PATH` set to PipeWire's JACK folder (on Gentoo,
+    `/usr/lib64/pipewire-0.3/jack`).
   - Mednafen 1.32, either a native install or the Flatpak `com.github.AmatCoder.mednaffe`, which
     carries it.
 - XR glasses with a 3840x1080 SBS mode.
@@ -76,7 +78,8 @@ Each eye of the Virtual Boy is 384x224. Each eye of the glasses is 1920x1080.
 
 ## What it writes
 
-- RetroArch: two files in a `virtualboy-xr` folder inside RetroArch's own configuration folder.
+- RetroArch: two files in a `virtualboy-xr` folder inside RetroArch's own configuration folder
+  (for a portable AppImage, the `.home` folder beside it).
   One is passed with `--appendconfig`; the other holds the core options for the run, starting
   from your own Beetle VB options. The appended file turns off "save configuration on exit" for
   that run, so nothing reaches your `retroarch.cfg`. Settings you change in RetroArch's menu
