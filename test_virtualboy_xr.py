@@ -128,7 +128,7 @@ def test_retroarch_run_writes_only_session_files(tmp_path, monkeypatch, capfd):
     cfg = tmp_path / "config"
     core = cfg / "retroarch" / "cores" / vx.CORE_FILE
     core.parent.mkdir(parents=True)
-    core.write_text("")
+    core.write_bytes(b"vb_sidebyside_separation")
     user_cfg = cfg / "retroarch" / "retroarch.cfg"
     user_cfg.write_text('video_fullscreen = "false"\n')
     rom = tmp_path / "game.vb"
@@ -162,3 +162,37 @@ def test_portable_appimage_config_folder(tmp_path):
     assert vx.find_retroarch(exe)[1].endswith(os.path.join(".config", "retroarch"))
     (tmp_path / "RetroArch.AppImage.home").mkdir()
     assert vx.find_retroarch(exe)[1] == str(tmp_path / "RetroArch.AppImage.home" / ".config" / "retroarch")
+
+
+def test_old_core_falls_back_to_crop(tmp_path, monkeypatch, capfd):
+    cfg = tmp_path / "config"
+    core = cfg / "retroarch" / "cores" / vx.CORE_FILE
+    core.parent.mkdir(parents=True)
+    core.write_bytes(b"\x7fELF vb_3dmode vb_color_mode")
+    assert not vx.core_has_separation(str(core))
+    rom = tmp_path / "game.vb"
+    rom.write_text("")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(cfg))
+    monkeypatch.setenv("XRD_XRDRIVER_DIR", str(tmp_path / "nodriver"))
+    assert vx.main(["--no-place", "--retroarch", _fake(tmp_path, "retroarch"), str(rom)]) == 0
+    sdir = cfg / "retroarch" / "virtualboy-xr"
+    assert 'video_scale_integer_scaling = "1"' in (sdir / "session.cfg").read_text()
+    assert 'vb_sidebyside_separation = "0"' in (sdir / "options.cfg").read_text()
+    assert "too old" in capfd.readouterr().err
+    core.write_bytes(b"\x7fELF vb_sidebyside_separation")
+    assert vx.core_has_separation(str(core))
+
+
+def test_shortcut(tmp_path, monkeypatch):
+    assert vx.shortcut_title("/roms/Mario's Tennis (Japan, USA).zip") == "Mario's Tennis"
+    assert vx.shortcut_options(["--color", "white", "--steam-shortcut", "g.vb"]) == ["--color", "white"]
+    rom = tmp_path / "Red Alarm (USA).vb"
+    rom.write_text("")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("PATH", str(tmp_path / "nothing"))
+    assert vx.main(["--color", "white", "--steam-shortcut", str(rom)]) == 0
+    script = tmp_path / "data" / "virtualboy-xr" / "shortcuts" / "Red Alarm (3D)"
+    body = script.read_text()
+    assert body.startswith("#!/bin/sh\n")
+    assert f"--color white '{rom}'" in body or f"--color white {rom}" in body
+    assert os.access(script, os.X_OK)
