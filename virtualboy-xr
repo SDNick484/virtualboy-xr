@@ -28,6 +28,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -671,6 +672,28 @@ def pick_emulator(choice, swap, have_retroarch, have_mednafen):
     return choice, None
 
 
+class Stopped(Exception):
+    """Raised in the main thread when something outside asks the launcher to stop."""
+
+
+def on_stop_signal(signum, frame):
+    raise Stopped()
+
+
+def stop_emulator(proc, cmd):
+    """Stops the emulator and returns its exit code."""
+    if cmd[:2] == ["flatpak", "run"]:  # stopping "flatpak run" leaves the app inside running
+        app = next(a for a in cmd[2:] if not a.startswith("-"))
+        subprocess.run(["flatpak", "kill", app], capture_output=True)
+    else:
+        proc.terminate()
+    try:
+        return proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.wait()
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="virtualboy-xr",
@@ -765,7 +788,12 @@ def main(argv=None):
                 note(f"automatic SBS switch: {why}; switch the glasses to SBS mode yourself")
 
     stop = threading.Event()
+    proc = None
     rc = 1
+    # Steam stops a game by signalling this process: without these, the glasses would be
+    # left in SBS and the emulator could be left running.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, on_stop_signal)
     try:
         cmd = (retroarch_session if emulator == "retroarch" else mednafen_session)(args, monitor)
         if cmd is None:
@@ -781,11 +809,12 @@ def main(argv=None):
                 ).start()
             except OSError as e:
                 note(f"cannot move the window for you ({e}); drag it to the glasses")
-        try:
-            rc = proc.wait()
-        except KeyboardInterrupt:
-            proc.terminate()
-            rc = proc.wait()
+        rc = proc.wait()
+    except (KeyboardInterrupt, Stopped):
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)  # finish the clean-up below undisturbed
+        if proc:
+            rc = stop_emulator(proc, cmd)
     finally:
         stop.set()
         if switched:
