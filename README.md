@@ -98,7 +98,9 @@ Each eye of the Virtual Boy is 384x224. Each eye of the glasses is 1920x1080.
   during the run are not saved either.
 - Mednafen: one file, `~/.cache/virtualboy-xr/mednafen-session.cfg`, passed with `-ovconfig`.
   Mednafen never writes those settings back to `mednafen.cfg`.
-- The glasses: if the launcher switched them to SBS, it switches them back to 1080p at exit.
+- The glasses: if the launcher switched them to SBS, it switches them back to 1080p at exit. If it
+  is stopped from outside, as Steam does when you quit a game from its menu, it stops the emulator
+  and does the same.
 
 ## Steam Deck
 

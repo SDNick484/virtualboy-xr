@@ -3,6 +3,9 @@
 import importlib.machinery
 import importlib.util
 import os
+import signal
+import subprocess
+import time
 
 _path = os.path.join(os.path.dirname(__file__), "virtualboy-xr")
 _loader = importlib.machinery.SourceFileLoader("virtualboy_xr", _path)
@@ -196,3 +199,33 @@ def test_shortcut(tmp_path, monkeypatch):
     assert body.startswith("#!/bin/sh\n")
     assert f"--color white '{rom}'" in body or f"--color white {rom}" in body
     assert os.access(script, os.X_OK)
+
+
+def test_being_stopped_by_steam_stops_the_emulator_and_switches_the_glasses_back(tmp_path):
+    pidfile = tmp_path / "pid"
+    exe = tmp_path / "mednafen"
+    # Only the start with the game writes the file: the launcher may ask for the version first.
+    exe.write_text(f"#!/bin/sh\ncase \"$*\" in *game.vb*) ;; *) exit 0 ;; esac\n"
+                   f"echo $$ > {pidfile}\nexec sleep 60\n")
+    exe.chmod(0o755)
+    game = tmp_path / "game.vb"
+    game.write_text("")
+    driver = tmp_path / "driver"
+    driver.mkdir()
+    (driver / "xr_driver_state").write_text(
+        f"heartbeat={int(time.time())}\nsbs_mode_supported=true\nsbs_mode_enabled=false\n")
+    env = {k: v for k, v in os.environ.items() if k != "SteamVirtualGamepadInfo"}
+    env.update(HOME=str(tmp_path), XDG_CONFIG_HOME=str(tmp_path / "config"),
+               XDG_CACHE_HOME=str(tmp_path / "cache"), XRD_XRDRIVER_DIR=str(driver))
+    p = subprocess.Popen([_path, "--no-place", "--emulator", "mednafen", "--mednafen", str(exe), str(game)],
+                         env=env, stderr=subprocess.PIPE, text=True)
+    for _ in range(200):
+        if pidfile.exists() and pidfile.read_text().strip():
+            break
+        time.sleep(0.05)
+    child = int(pidfile.read_text())
+    assert (driver / "xr_driver_control").read_text() == "sbs_mode=enable\n"
+    p.send_signal(signal.SIGTERM)
+    _, err = p.communicate(timeout=30)
+    assert (driver / "xr_driver_control").read_text() == "sbs_mode=disable\n", err
+    assert not os.path.exists(f"/proc/{child}")
